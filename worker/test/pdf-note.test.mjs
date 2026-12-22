@@ -4,7 +4,7 @@ import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { stripTypeScriptTypes } from "node:module";
 import worker from "../src/index.ts";
-import { mockBucket, signedAccess, request, keyPath } from "./fixtures.mjs";
+import { mockBucket, signedAccess, request, keyPath } from "./adapter-fixtures.mjs";
 
 const root = new URL("../dashboard/", import.meta.url);
 const bytes = await readFile(new URL("pdf-note-v1/annotation-note.svg", root));
@@ -99,7 +99,7 @@ test("Note backend status, MIME, length, full digest, encoding, fetch/read and p
   const source = await readFile(new URL("../src/index.ts", import.meta.url), "utf8");
   for (const replacement of ['const PDF_NOTE_PIN = undefined;', 'const PDF_NOTE_PIN = {bytes:1083, hash:"wrong"};']) {
     const changed = source.replace(/const PDF_NOTE_PIN = [^;]+;/, replacement)
-      .replace('"./console-api.ts"', JSON.stringify(new URL("../src/console-api.ts", import.meta.url).href));
+      .replace(/"(\.\/[\w-]+\.ts)"/g, (_, path) => JSON.stringify(new URL("../src/" + path, import.meta.url).href));
     assert.notEqual(changed, source);
     const mutant = (await import("data:text/javascript;base64," + Buffer.from(stripTypeScriptTypes(changed)).toString("base64"))).default;
     f.env.ASSETS.fetch = async () => make();
@@ -166,7 +166,7 @@ test("observable noncanonical Note/annotation resources never reach ASSETS, R2 o
   ];
   for (const path of invalidPaths) {
     const response = await f.send(request(path));
-    closed(response, 404);
+    closed(response, /%(?![0-9a-f]{2})/i.test(path) ? 400 : 404); // The shared URL check rejects a broken escape first.
     assert.equal(f.seen.length, 0, path);
     assert.equal(f.calls.length, 0, path);
   }

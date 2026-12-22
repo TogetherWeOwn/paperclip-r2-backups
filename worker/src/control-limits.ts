@@ -1,14 +1,13 @@
+import { ControlError } from "./control-headers.ts";
+import { CONTROL_LIMITS, readControl } from "./control-reader.ts";
+import { QUERY_LIMITS } from "./control-routing.ts";
+import { VALIDATION_LIMITS } from "./control-validation.ts";
+
 export const LIMITS = Object.freeze({
-  controlBytes: 4_194_304,
-  controlTimeoutMs: 10_000,
-  parts: 10_000,
-  etagBytes: 256,
-  keyBytes: 1_024,
-  encodedKeyBytes: 4_096,
-  uploadIdBytes: 2_048,
-  queryBytes: 8_192,
-  includes: 16,
-  includeBytes: 64,
+  ...VALIDATION_LIMITS,
+  ...QUERY_LIMITS,
+  controlBytes: CONTROL_LIMITS.bytes,
+  controlTimeoutMs: CONTROL_LIMITS.milliseconds,
   encodedMetadataBytes: 4_096,
   metadataJsonBytes: 3_072,
   customEntries: 128,
@@ -41,65 +40,16 @@ export function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** One absolute deadline, one bounded byte buffer, and one parse; never clone the request. */
+/** The reviewed bounded reader, then a stricter decode than Request.json(): invalid UTF-8 is rejected. */
 export async function readControlJson(
   request: Request,
   limits: { controlBytes: number; controlTimeoutMs: number } = LIMITS,
 ): Promise<Record<string, unknown>> {
-  function rejectUnread(status: number): never {
-    if (request.body) void request.body.cancel().catch(() => {});
-    throw new InputError(status);
-  }
-  const encoding = request.headers.get("content-encoding");
-  if (encoding !== null && encoding.toLowerCase() !== "identity") rejectUnread(415);
-  const length = request.headers.get("content-length");
-  if (length !== null) {
-    if (!/^\d{1,16}$/.test(length)) rejectUnread(400);
-    if (Number(length) > limits.controlBytes) rejectUnread(413);
-  }
-  if (!request.body) throw new InputError();
-
-  const expiresAt = performance.now() + limits.controlTimeoutMs;
-  const reader = request.body.getReader();
-  let interrupted = false;
-  const timer = setTimeout(() => {
-    interrupted = true;
-    // Cancelling settles a pending read without awaiting the producer's acknowledgement.
-    void reader.cancel().catch(() => {});
-  }, limits.controlTimeoutMs);
-  let complete = false;
   try {
-    // Copy into bounded storage, rather than retaining arbitrarily many tiny/empty chunks.
-    let buffer = new Uint8Array(Math.min(16_384, limits.controlBytes));
-    let size = 0;
-    while (true) {
-      // Already-resolved empty reads can starve timer callbacks; check the clock as well.
-      if (performance.now() >= expiresAt) throw new InputError(408);
-      const { done, value } = await reader.read();
-      if (interrupted || performance.now() >= expiresAt) throw new InputError(408);
-      if (done) break;
-      if (value.byteLength > limits.controlBytes - size) throw new InputError(413);
-      const required = size + value.byteLength;
-      if (required > buffer.byteLength) {
-        const next = new Uint8Array(Math.min(limits.controlBytes, Math.max(required, buffer.byteLength * 2)));
-        next.set(buffer.subarray(0, size));
-        buffer = next;
-      }
-      buffer.set(value, size);
-      size = required;
-    }
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buffer.subarray(0, size));
-    const result = record(JSON.parse(text));
-    complete = true;
-    return result;
+    const bytes = await readControl(request, { bytes: limits.controlBytes, milliseconds: limits.controlTimeoutMs });
+    return record(JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes)));
   } catch (error) {
-    if (error instanceof InputError) throw error;
-    throw new InputError();
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    // Cancellation is initiated but not awaited: a failing source must not extend the deadline.
-    if (!complete) void reader.cancel().catch(() => {});
-    reader.releaseLock();
+    throw new InputError(error instanceof ControlError ? error.status : 400);
   }
 }
 

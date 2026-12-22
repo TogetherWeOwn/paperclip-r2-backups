@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { mkdir, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { encode } from "./fixtures.mjs";
+import { encode } from "./adapter-fixtures.mjs";
 
 // Existing exact Wrangler tool dependencies only; no test/runtime package addition.
 // This ephemeral native runtime runs in Actions and is disposed even on failure.

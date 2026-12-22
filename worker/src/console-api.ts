@@ -1,3 +1,5 @@
+import { ControlError } from "./control-headers.ts";
+import { controlUrl } from "./control-routing.ts";
 import {
   LIMITS, InputError, boundedString, completionParts, customMetadata, decodeBase64, decodeKey,
   httpMetadata, queryFor, queryValue, readControlJson,
@@ -118,7 +120,7 @@ export async function consoleApi(
 ): Promise<Response> {
   try {
     const query = queryFor(request.url);
-    const path = new URL(request.url).pathname;
+    const path = controlUrl(request.url).pathname;
     if (path === "/api/server/config") {
       if (request.method !== "GET") return failure(405);
       checkQuery(query, []);
@@ -224,7 +226,7 @@ export async function consoleApi(
     if (object === null) return failure(404);
     return new Response(object.body, { headers: objectHeaders(object, key) });
   } catch (error) {
-    if (error instanceof InputError) return failure(error.status);
+    if (error instanceof InputError || error instanceof ControlError) return failure(error.status);
     // One constant safe log at most; no platform exception detail or request values.
     console.error("Backup console operation failed");
     return failure(500);

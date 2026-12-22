@@ -6,6 +6,7 @@ import {
 } from "../src/control-limits.ts";
 
 const encoder = new TextEncoder();
+const { signal } = new AbortController();
 const b64 = (text) => Buffer.from(text).toString("base64");
 const invalid = (fn, status = 400) => assert.throws(fn, (error) => error instanceof InputError && error.status === status);
 
@@ -19,7 +20,7 @@ function input(chunks, headers = {}) {
     },
     cancel() { cancelled++; },
   }, { highWaterMark: 0 });
-  return { request: { headers: new Headers(headers), body }, cancelled: () => cancelled };
+  return { request: { headers: new Headers(headers), body, signal }, cancelled: () => cancelled };
 }
 
 const small = { controlBytes: 16, controlTimeoutMs: 200 };
@@ -94,7 +95,7 @@ test("malformed JSON/UTF-8, non-record JSON and stream failure have fixed errors
     await assert.rejects(readControlJson(input([chunk]).request, small), { message: "Invalid request", status: 400 });
   }
   const body = new ReadableStream({ pull(controller) { controller.error(new Error("private source detail")); } });
-  await assert.rejects(readControlJson({ headers: new Headers(), body }, small), { message: "Invalid request", status: 400 });
+  await assert.rejects(readControlJson({ headers: new Headers(), body, signal }, small), { message: "Invalid request", status: 400 });
   assert.equal(body.locked, false);
 });
 
@@ -113,7 +114,7 @@ test("absolute deadline cancels a stalled source without awaiting cancel and cle
     pull() { return new Promise(() => {}); },
     cancel() { cancelled++; return new Promise(() => {}); },
   }, { highWaterMark: 0 });
-  await assert.rejects(readControlJson({ headers: new Headers(), body }, { ...small, controlTimeoutMs: 15 }), { status: 408 });
+  await assert.rejects(readControlJson({ headers: new Headers(), body, signal }, { ...small, controlTimeoutMs: 15 }), { status: 408 });
   assert.equal(cancelled, 1);
   assert.equal(body.locked, false);
   assert.equal(timers.size, 0);
@@ -127,7 +128,7 @@ test("already-resolved empty reads cannot starve the absolute deadline", async (
     pull(controller) { controller.enqueue(new Uint8Array()); },
     cancel() { cancelled++; },
   }, { highWaterMark: 0 });
-  await assert.rejects(readControlJson({ headers: new Headers(), body }, { ...small, controlTimeoutMs: 15 }), { status: 408 });
+  await assert.rejects(readControlJson({ headers: new Headers(), body, signal }, { ...small, controlTimeoutMs: 15 }), { status: 408 });
   assert.equal(cancelled, 1);
 });
 

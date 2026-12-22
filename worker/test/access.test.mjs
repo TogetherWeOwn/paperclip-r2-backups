@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import worker from "../src/index.ts";
-import { encode, keyPath, mockBucket, request, signedAccess } from "./fixtures.mjs";
+import { encode, keyPath, mockBucket, request, signedAccess } from "./adapter-fixtures.mjs";
 
 const base = "/api/buckets/BACKUPS";
 

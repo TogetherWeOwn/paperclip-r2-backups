@@ -39,7 +39,7 @@ jobs:
   restore-fixtures:
     name: Offsite restore fixtures
     needs: changes
-    if: needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).backup
+    if: github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).backup
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -71,9 +71,9 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
   worker:
-    name: Worker adapter and pinned client
+    name: Worker verification (no deploy)
     needs: changes
-    if: needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).worker
+    if: github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).worker
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -86,29 +86,67 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.21.0'
-      - name: Require the reviewed native manager and project policy
+      - name: Select preinstalled Node 24 without installing tools
+        shell: bash
         run: |
-          test "$(npm --version)" = '11.19.0'
-          test "$(npm config get min-release-age)" = '3'
-          test "$(npm config get ignore-scripts)" = 'true'
-      - name: Clean install with release-age policy and hooks refused
+          mapfile -t bins < <(find "$RUNNER_TOOL_CACHE/node" -path '*/24.*/x64/bin' -type d | sort -V)
+          test "${#bins[@]}" -gt 0
+          printf '%s\n' "${bins[-1]}" >> "$GITHUB_PATH"
+      - name: Verify native install policy before clean install
+        run: |
+          node --version
+          npm --version
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import assert from 'node:assert/strict';
+          function eligible(version, config) {
+            const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+            if (!match) return false;
+            const [, major, minor] = match.map(Number);
+            return (major > 11 || (major === 11 && minor >= 19)) &&
+              config['min-release-age'] === 3 && config['ignore-scripts'] === true;
+          }
+          const policy = { 'min-release-age': 3, 'ignore-scripts': true };
+          assert.ok(eligible('11.19.0', policy));
+          assert.ok(!eligible('10.0.0', policy));
+          assert.ok(!eligible('11.18.9', policy));
+          assert.ok(!eligible('11.19.0-rc.1', policy));
+          assert.ok(!eligible('11.19.0', { ...policy, 'min-release-age': 0 }));
+          assert.ok(!eligible('11.19.0', { ...policy, 'ignore-scripts': false }));
+          const version = execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim();
+          const config = JSON.parse(execFileSync('npm', ['config', 'list', '--json'], { encoding: 'utf8' }));
+          assert.ok(eligible(version, config), 'stable npm >=11.19.0 and native install policy required');
+          JS
+      - name: Clean frozen install with no lifecycle exceptions
         run: npm ci --no-audit --no-fund
-      - name: Verify native locked graph without resolution
+      - name: Confirm manifest and lock graph were not changed
+        run: git diff --exit-code -- package.json package-lock.json
+      - name: Control header validation regressions
+        run: node --test test/control-headers.test.mjs
+      - name: Bounded control reader regressions
+        run: node --test test/control-reader.test.mjs
+      - name: Control body validation regressions
+        run: node --test test/control-validation.test.mjs
+      - name: Control routing and query regressions
+        run: node --test test/control-routing.test.mjs
+      - name: Control request replay regressions
+        run: node --test test/control-replay.test.mjs
+      - name: Wrapper integration regressions
+        run: node --experimental-test-module-mocks --test test/wrapper.test.mjs
+      - name: Explorer contract regressions against the native adapter
+        run: node --test test/explorer.test.mjs
+      - name: Record the locked graph and installed tool distributions
+        env:
+          EVIDENCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           mkdir -p artifacts
           npm ls --package-lock-only --all --json > artifacts/locked-graph.json
-      - name: Preserve exact installed tool distributions for inspection
-        env:
-          EVIDENCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: node test/record-build-evidence.mjs
-      - name: Typecheck the Worker
+          node test/record-build-evidence.mjs
+      - name: Typecheck Worker
         run: npm run typecheck
-      - name: Non-deploy Worker bundle and module metadata
+      - name: Non-deploy Worker build
         run: npm run build -- --metafile=artifacts/worker-metafile.json
-      - name: Finite-work, native R2, policy and real pinned-dashboard fixtures
+      - name: Full suite with native R2, browser and media fixtures
         run: npm test
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -129,10 +167,20 @@ jobs:
       - name: Require successful checks or intentionally skipped fixtures
         env:
           NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           python3 -I - <<'PY'
           import json, os
           jobs = json.loads(os.environ['NEEDS'])
           assert all(j['result'] in ('success', 'skipped') for j in jobs.values()), jobs
           assert jobs['changes']['result'] == jobs['unit']['result'] == 'success', jobs
+          outputs = jobs['changes']['outputs']
+          areas = json.loads(outputs['areas'])
+          selected = (os.environ['EVENT_NAME'] != 'pull_request'
+                      or outputs['full_run'] == 'true'
+                      or areas['backup'])
+          if selected:
+              assert jobs['restore-fixtures']['result'] == 'success', jobs
+          if os.environ['EVENT_NAME'] != 'pull_request' or outputs['full_run'] == 'true' or areas.get('worker', False):
+              assert jobs['worker']['result'] == 'success', jobs
           PY

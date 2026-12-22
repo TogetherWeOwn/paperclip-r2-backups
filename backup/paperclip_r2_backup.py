@@ -23,6 +23,7 @@ import tarfile
 import tempfile
 from dataclasses import dataclass, field
 
+import attachments
 import database_snapshots as snapshots
 from operation_lock import LockError, operation_lock
 
@@ -34,7 +35,8 @@ STATUS_KEY = "status/last-run.json"
 # Only these prefixes may ever be deleted from. Everything else in the bucket
 # (for example legacy data/ and ops/) is off limits.
 DELETABLE_PREFIXES = (DB_PREFIX, INSTANCE_PREFIX, *snapshots.PREFIXES)
-MANAGED_PREFIXES = (*DELETABLE_PREFIXES, STATUS_PREFIX)
+# attachments/ is managed (inventoried, cap-counted) but never deletable.
+MANAGED_PREFIXES = (*DELETABLE_PREFIXES, STATUS_PREFIX, attachments.DEST_PREFIX)
 
 DB_NAME_RE = re.compile(r"^paperclip-\d{8}-\d{6}\.sql\.gz$")
 TS_RE = re.compile(r"(\d{8})-(\d{6})")
@@ -85,6 +87,12 @@ def _int(env: dict, name: str, default: int) -> int:
     return value
 
 
+def validate_bucket(bucket: str) -> None:
+    # A path here would silently inventory only a subtree of the physical bucket.
+    if not isinstance(bucket, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", bucket):
+        raise BackupError("BACKUP_BUCKET must be a bucket name, not a path")
+
+
 @dataclass
 class Config:
     bucket: str
@@ -104,6 +112,10 @@ class Config:
     sources: tuple[snapshots.Source, ...] = ()
     receipt_dir: str = ""
     restore_weekday: int = 6  # Sunday UTC, inside the existing daily timer
+    attachments_source: str = ""  # bucket/prefix/ of Paperclip object storage; empty = off
+
+    def __post_init__(self):
+        validate_bucket(self.bucket)
 
     def retention_for(self, prefix: str) -> tuple[int, int, int]:
         if prefix == INSTANCE_PREFIX:
@@ -144,6 +156,7 @@ def load_config(env: dict | None = None) -> Config:
         rclone_bin=env.get("RCLONE_BIN", "rclone"),
         sources=snapshots.load_sources(env) if _bool(env.get("SNAPSHOT_BACKUPS")) else (),
         restore_weekday=weekday,
+        attachments_source=env.get("ATTACHMENTS_SOURCE", "").strip(),
         receipt_dir=os.path.expanduser(env.get("RESTORE_RECEIPT_DIR") or
                                       os.path.join(home, ".local/state/paperclip-r2-backup/receipts")),
     )
@@ -166,6 +179,7 @@ def assert_managed(key: str, prefixes=MANAGED_PREFIXES) -> None:
 
 class Rclone:
     def __init__(self, bucket: str, binary: str = "rclone"):
+        validate_bucket(bucket)
         self.bucket = bucket
         self.binary = binary
 
@@ -196,6 +210,40 @@ class Rclone:
             raise
         items = json.loads(out or "[]")
         return [Obj(prefix + i["Path"], int(i["Size"])) for i in items]
+
+    def bucket_inventory(self) -> list[Obj]:
+        """Read all object bytes for admission, without widening mutation guards.
+
+        A successful recursive listing consumes all backend pages. Unlike an
+        optional managed prefix, a missing bucket or empty response is unknown.
+        Never accept a partial command result or coerce malformed sizes to zero.
+        """
+        # Global rclone options can silently filter an otherwise valid listing.
+        # Allow remote configuration and our binary override, not inherited command
+        # defaults (including future filters). Do not log possibly sensitive values.
+        if any(name.startswith("RCLONE_") and name not in ("RCLONE_CONFIG", "RCLONE_BIN") and
+               not name.startswith("RCLONE_CONFIG_") for name in os.environ):
+            raise BackupError("whole-bucket inventory refuses rclone environment options")
+        out = self._run(["lsjson", "-R", "--files-only", "--no-mimetype",
+                         "--no-modtime", self._target("")])
+        try:
+            items = json.loads(out)
+            if not isinstance(items, list):
+                raise ValueError
+            objects = []
+            seen = set()
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError
+                key, size = item.get("Path"), item.get("Size")
+                if (not isinstance(key, str) or not key or key in seen or
+                        type(size) is not int or size < 0 or item.get("IsDir") is not False):
+                    raise ValueError
+                seen.add(key)
+                objects.append(Obj(key, size))
+            return objects
+        except (ValueError, TypeError):
+            raise BackupError("invalid whole-bucket inventory") from None
 
     def upload(self, local: str, key: str) -> None:
         assert_managed(key)
@@ -458,6 +506,8 @@ def compute_retention(cfg: Config, existing: dict, now: dt.datetime,
     for prefix in DELETABLE_PREFIXES:
         plan = plan_retention(existing[prefix], now, cfg.retention_for(prefix),
                               remaining, upload_ok, prefix)
+        for key in plan.delete:
+            assert_managed(key, (prefix,))
         remaining -= len(plan.delete)
         plans[prefix] = plan
     return plans
@@ -536,7 +586,19 @@ def projected_with_status(status: dict, existing: dict, incoming: list[Obj],
         total = updated
 
 
-def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False) -> int:
+def inventory_state(rc) -> tuple[int, dict]:
+    """Keep managed retention inputs, not the full unrelated-object inventory."""
+    existing = {p: [] for p in MANAGED_PREFIXES}
+    bucket_bytes = 0
+    for obj in rc.bucket_inventory():
+        bucket_bytes += obj.size
+        prefix = next((p for p in MANAGED_PREFIXES if obj.key.startswith(p)), None)
+        if prefix is not None:
+            existing[prefix].append(obj)
+    return bucket_bytes, existing
+
+
+def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False, mirror=None) -> int:
     now = now.astimezone(dt.timezone.utc)
     clock_start = snapshots.utc_now() if not dry_run else now
     start_tick = snapshots.time.monotonic()
@@ -549,9 +611,10 @@ def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False) -> int:
     tmp_root = None
     code = EXIT_ERROR
     try:
-        existing = {p: rc.list(p) for p in MANAGED_PREFIXES}
+        bucket_bytes, existing = inventory_state(rc)
         managed = sum(o.size for objs in existing.values() for o in objs)
         status["managed_bytes"] = managed
+        status["bucket_bytes"] = bucket_bytes
         today = now.date()
 
         # a) pick the database dump and make sure it is recent
@@ -628,14 +691,24 @@ def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False) -> int:
                 planned.append((tar_path, tar_key))
             incoming_objs = [Obj(k, os.path.getsize(p)) for p, k in planned]
 
-        # Capture/upload may take hours. Freshness and retention use observation
-        # time, not the invocation timestamp retained in the run receipt.
+        # Refresh after capture, immediately before admission. The shared CLI
+        # lock does not reserve capacity against independent external writers.
+        bucket_bytes, existing = inventory_state(rc)
+
+        # Capture and inventory may take hours. Freshness and retention use
+        # observation time after both, not the invocation time in the receipt.
         invoked_at = now
         if not dry_run:
             now = snapshots.utc_now()
             if clock_start < invoked_at:
                 raise BackupError("snapshot clock moved backward since invocation")
             snapshots.check_clock(clock_start, start_tick, now, snapshots.time.monotonic())
+        managed = sum(o.size for objs in existing.values() for o in objs)
+        status["managed_bytes"] = managed
+        status["bucket_bytes"] = bucket_bytes
+        current_keys = {o.key for objs in existing.values() for o in objs}
+        if any(o.key in current_keys for o in incoming_objs):
+            raise BackupError("pending backup key appeared during capture; retry without overwriting")
 
         # c) cap guard against the projected size: current + incoming - planned deletions
         incoming = sum(o.size for o in incoming_objs)
@@ -651,7 +724,7 @@ def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False) -> int:
                 freed = sum(sizes[k] for pl in plans.values() for k in pl.delete)
             except BackupError as exc:
                 retention_block = str(exc)
-        projected = managed + incoming - freed
+        projected = bucket_bytes + incoming - freed
         # Dry-run reserves the real receipt too, without publishing it. New
         # instance/supplemental data sizes retain the documented estimates.
         receipt = dict(status, dry_run=False,
@@ -659,7 +732,7 @@ def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False) -> int:
         projected = projected_with_status(receipt, existing, incoming_objs, plans, projected)
         status["projected_bytes"] = projected
         if projected > cfg.cap_bytes:
-            status["error"] = (f"cap reached: projected {projected} (managed {managed} + "
+            status["error"] = (f"cap reached: projected {projected} (bucket {bucket_bytes}, managed {managed}; + "
                                f"incoming {incoming} - freed {freed}, including status growth) > cap {cfg.cap_bytes}; "
                                "nothing uploaded")
             log(status["error"])
@@ -711,6 +784,27 @@ def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False) -> int:
         # Apply exactly the plan credited by capacity admission. The refreshed
         # freshness clock may cross a GFS boundary and change which bytes expire.
         apply_retention(plans, rc, status, dry_run)
+        # e) attachment mirror, only after the database backup fully succeeded
+        if mirror is not None:
+            objects = rc.bucket_inventory()
+            physical = sum(o.size for o in objects)
+            # Live: the fresh physical inventory already holds this run's uploads and
+            # deletions. Dry-run uploaded nothing, so admit against the simulated
+            # post-upload/post-retention size credited by the admission above.
+            base = projected if dry_run else physical
+
+            def receipt_growth(summary: dict) -> int:
+                receipt = dict(status, ok=True, exit_code=EXIT_OK, error=None,
+                               dry_run=False, attachments=summary)
+                return max(0, snapshots.status_replacement_bytes(
+                    objects, STATUS_KEY, status_data(receipt)) - physical)
+
+            try:
+                status["attachments"] = attachments.mirror(
+                    mirror, cfg.cap_bytes, base, _ensure_dir(cfg.tmp_dir), dry_run, log,
+                    reserve=receipt_growth)
+            except attachments.AttachmentError as exc:
+                raise BackupError(f"attachments: {exc}") from None
         status["ok"] = True
         status["exit_code"] = code = EXIT_OK
     except _Stop:
@@ -730,7 +824,7 @@ def run(cfg: Config, rc, now: dt.datetime, dry_run: bool = False) -> int:
             # Re-list even on partial upload/delete or failed initial inventory.
             # The shared CLI lock excludes our other backup/drill writers. If the
             # exact replacement cannot be admitted, retain the previous object.
-            objects = [o for prefix in MANAGED_PREFIXES for o in rc.list(prefix)]
+            objects = rc.bucket_inventory()
             if snapshots.status_replacement_bytes(objects, STATUS_KEY, data) > cfg.cap_bytes:
                 raise BackupError("status would exceed aggregate storage cap; previous status retained")
             rc.put_bytes(data, STATUS_KEY)
@@ -775,17 +869,25 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config()
         rc = Rclone(cfg.bucket, cfg.rclone_bin)
         now = dt.datetime.now(dt.timezone.utc)
+
+        def build_mirror():
+            # Only backup and dry-run need the source; restore drills never do.
+            if not cfg.attachments_source:
+                return None
+            return attachments.Mirror(cfg.attachments_source, cfg.bucket, dict(os.environ),
+                                      cfg.rclone_bin)
+
         if dry_run:
-            return run(cfg, rc, now, True)
+            return run(cfg, rc, now, True, build_mirror())
         # Shared lock protects retention/download and prevents overlapping source dumps.
         with operation_lock(os.path.join(_ensure_dir(cfg.tmp_dir), "operation.lock")):
             if "--restore-drill" in argv:
                 return snapshots.drill(cfg, rc, now)
-            code = run(cfg, rc, now)
+            code = run(cfg, rc, now, mirror=build_mirror())
             if code == EXIT_OK and cfg.sources and now.weekday() == cfg.restore_weekday:
                 return snapshots.drill(cfg, rc, dt.datetime.now(dt.timezone.utc))
             return code
-    except (BackupError, snapshots.SnapshotError, LockError) as exc:
+    except (BackupError, snapshots.SnapshotError, LockError, attachments.AttachmentError) as exc:
         log(f"error: {exc}")
         return EXIT_ERROR
 

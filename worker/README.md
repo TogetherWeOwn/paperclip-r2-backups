@@ -25,6 +25,7 @@ Files remain ordinary R2 objects; there is no storage migration or client-side e
 4. Writes are limited to `WRITE_PREFIXES`, default `db/,instance/,status/`. Move checks
    both source and destination; copy checks only its destination. `*` widens write
    prefixes but does **not** disable byte, query, collection or metadata validation.
+   The shared control layer and the adapter each check the target.
 5. Every method other than GET/HEAD/OPTIONS requires `Sec-Fetch-Site: same-origin`,
    or an Origin equal to the Worker origin when fetch-site is absent. JSON control
    routes require the `application/json` media type (parameters are accepted).
@@ -75,6 +76,15 @@ No inherited preview finding is cleared by these headers alone.
 
 All bucket routes use `/api/buckets/BACKUPS`. Keys are base64-encoded UTF-8;
 path keys may be URL-escaped once. Malformed encodings have no fallback decoder.
+Escaped route names such as `/api/%62uckets/` resolve to the same route and the same checks.
+
+The [Explorer contract fixtures](test/explorer.test.mjs) that main ran against Explorer
+now run against the adapter. The adapter differs on purpose in four ways:
+
+- A double-escaped metadata key returns `404`. Explorer decoded it twice.
+- A nested custom metadata value returns `400`. Explorer passed it to R2.
+- An unknown query name returns `400`. Explorer ignored it.
+- A storage error returns a fixed `500`. Explorer returned `400` with the error text.
 
 | Method | Path | Result / operation |
 |---|---|---|
@@ -105,10 +115,14 @@ Downloads do not add range processing or full-object buffering.
 
 ## Permanent finite-work bounds
 
+- Two layers apply the same budgets. The [control layer](src/index.ts) runs after Access
+  and CSRF and before the adapter. It uses the [reader](src/control-reader.ts),
+  [routing](src/control-routing.ts) and [validation](src/control-validation.ts) checks
+  and replays the bounded bytes. The adapter imports those limits and that reader.
 - Actual JSON body bytes: **4,194,304 inclusive**, with a **10-second absolute read
-  deadline**, cancellation and timer cleanup. Missing/misleading Content-Length does
-  not bypass accounting. Unsupported Content-Encoding is rejected. One bounded byte
-  buffer handles tiny/empty chunks; the body is parsed once for authorization and use.
+  deadline**, cancellation and timer cleanup. A missing or misleading Content-Length does
+  not bypass accounting. Content-Encoding must be absent or `identity`. The adapter also
+  rejects invalid UTF-8.
 - Binary upload/download and metadata-rewrite bodies stay streams. The control-JSON
   cap never applies to object bytes. Platform request/object-size limits still apply.
 - Completion: **1–10,000** parts, count/type before item access; integer partNumber
@@ -129,6 +143,8 @@ Downloads do not add range processing or full-object buffering.
   Both metadata records together must also fit R2's [8,192-byte object metadata
   limit](https://developers.cloudflare.com/r2/platform/limits/). Tighter platform
   restrictions continue to apply; these bounds are not permission to exceed them.
+- Control rejections return a fixed `Control request rejected` body: `400` for invalid input,
+  `408` for a read timeout, `413` for size and `415` for encoding. They are not logged.
 - First failure stops processing. Fixed no-store error envelopes are under **1,024
   bytes**; at most one constant safe log under **512 bytes** is emitted. Internal
   exceptions and request body/keys/tokens/etags/uploadIds are never reflected.
@@ -209,43 +225,90 @@ This single Note resource does not add CMaps, fonts, real workers, other annotat
 images or a claim of general PDF compatibility; broader PDF/F6/F7 review remains open.
 
 Retained tools are exact: workers-types 5.20261101.1, TypeScript 7.0.2, Wrangler
-4.156.1 and their unchanged locked dependency objects. Use npm **11.19.0** with the
-project `.npmrc`: `min-release-age=3`, `ignore-scripts=true`. Root lifecycle hooks
-are absent. Locked install-hook candidates esbuild 0.28.2, fsevents 2.3.3 and workerd
-1.20261101.1 are **not exemptions**: no hook execution, rebuild or release-age bypass
-is authorized by this repository. Existing locks are not retrospective provenance
-or publication-age evidence. Review an indispensable narrow exception separately
-rather than enabling scripts globally.
+4.156.1 and their unchanged locked dependency objects. Locked install-hook candidates
+esbuild 0.28.2, fsevents 2.3.3 and workerd 1.20261101.1 are **not exemptions**.
 
-## Verification and deployment
+## Dependency policy
 
-Full tests, clean install, typecheck and non-deploy build run in **GitHub Actions**,
-not on the shared development host. The additive Worker job uses the exact PR SHA,
-checks native npm policy, installs with hooks refused, verifies the native lock,
-runs Node finite-work/mocked-R2 fixtures, ephemeral native R2 fixtures and the real
-pinned browser client's API calls, then runs `wrangler deploy --dry-run`. Chrome
-availability is a qualification prerequisite, never a skipped compatibility pass.
-Ephemeral fixture servers, native runtimes and Chrome profiles/processes are cleaned
-up on success/failure. No production bucket, token, domain or deployment is used.
+Use stable npm 11.19.0 or newer for dependency work; 11.19.0 is the verified
+baseline. The Worker configuration sets `min-release-age=3` days and
+`ignore-scripts=true`, with no lifecycle-script exceptions. CI verifies the
+actual npm version and effective settings before its clean install; managed
+hosts are expected to use the same supported policy. The age setting does not
+retroactively audit versions already present in the lockfile.
 
-`npm run typecheck`, `npm test` and `npm run build` are the reviewed Actions commands.
-`npm run deploy` remains a **separate, explicitly authorized production operation**;
-a source merge or green CI is not deployment approval. Do not change secrets or
-publish a preview as part of verification. Any preview must be authorized, bounded,
-on-demand, zero-idle-cost and cleaned up after failure/cancellation as well as use.
+Unsupported local npm clients are outside this enforcement boundary. The
+`engines` declaration advertises the minimum version, and newer clients may
+refuse unsupported versions, but this is not universal pre-resolution
+protection: older npm can resolve dependencies before checking engines. A
+warning or later refusal does not undo that resolution.
+
+## Non-deploy verification
+
+[Backup CI](../.github/workflows/ci.yml) runs **Worker verification (no deploy)**
+for PRs that touch `worker/` (including drafts), full-run PRs, and non-PR runs.
+It selects preinstalled Node 24, checks npm and the policy above, runs
+`npm ci --no-audit --no-fund` and confirms the manifest and lockfile did not change.
+It then runs the control and contract fixtures, `npm run typecheck`, `npm run build`
+(`wrangler deploy --dry-run --outdir dist`) and `npm test`. Use a successful Worker job
+for the exact revision under review. A skipped job is not evidence.
+
+`npm test` adds ephemeral native R2 and the shipped client in Chrome. A missing Chrome
+fails the suite. The audio and video previews use bytes from
+[media-encoder.mjs](test/media-encoder.mjs), which needs no corpus, encoder or download.
+[media-fixtures.mjs](test/media-fixtures.mjs) pins their SHA-256 digests and fails if they
+change. Chrome must play, pause and seek both files, find the 440 Hz tone and find the
+colour bars. This covers Chrome only, not Firefox, Safari or Edge.
+
+CI uses no live bucket, token or domain. It does not deploy or configure Access.
 
 Rollback has no storage migration to reverse, but restoring the previous server
 bundle can reintroduce its removed dependency graph. Preserve containment and get
 the normal exact-artifact release decision; never call that a clean security rollback.
 
+## Deploy (authorized operators only)
+
+Production deployment requires separate release qualification and approval.
+These are manual instructions, not evidence that a Worker, domain, Access app,
+or credentials are in place. Use Node 24 and stable npm 11.19.0 or newer. Check
+the actual versions (`node --version`, `npm --version`) before installing. From
+the repo root, verify the effective policy and install from the lockfile:
+
+```bash
+cd worker &&
+  test "$(npm config get min-release-age)" = 3 &&
+  test "$(npm config get ignore-scripts)" = true &&
+  npm ci --no-audit --no-fund
+```
+
+Proceed only after that succeeds. From `worker/`, use the installed, locked
+Wrangler, not a CLI fetched on demand. Use existing authorized Cloudflare
+credentials or, if interactive login is authorized, `./node_modules/.bin/wrangler login`.
+For token-based deployments, set `CLOUDFLARE_ACCOUNT_ID` to the intended account.
+Verify the target account before running any separately authorized deployment or
+secret update:
+
+```bash
+./node_modules/.bin/wrangler deploy
+./node_modules/.bin/wrangler secret put ACCESS_TEAM_NAME
+./node_modules/.bin/wrangler secret put ACCESS_AUD
+```
+
+Supply the values at the CLI prompts. Configure the Access app before exposing
+the Worker on a custom domain (Worker → Settings → Domains and Routes, or the
+Workers Domains API). See the setup below.
+
 ## Cloudflare Access setup
 
-1. `ACCESS_TEAM_NAME` is only the subdomain of `<TEAM_NAME>.cloudflareaccess.com`.
-2. Protect the exact custom domain with an Access **Self-hosted** application and a
-   policy restricted to the intended owner identity/account-members group.
-3. Disable unused identity providers. Use SameSite=Lax (or Strict), HttpOnly and
-   binding cookies; short sessions are preferable. Worker CSRF checks are defense
-   in depth, not a substitute for the Access policy.
-4. `ACCESS_AUD` is the application's Audience tag. The domain must have no other
-   route or bypass policy that skips Access. Provision secrets/domain bindings only
-   through the authorized operational process, never from the CI fixture job.
+1. Zero Trust, Settings, Custom pages: note the **team domain**. `ACCESS_TEAM_NAME` is the
+   subdomain part only (`<TEAM_NAME>.cloudflareaccess.com`).
+2. Zero Trust, Access, Applications, Add, **Self-hosted**:
+   - Application domain: the exact hostname you attach to the Worker.
+   - Identity providers: the "Login with Cloudflare" provider (restrict to account members); disable others.
+   - Policy: Allow, include only the owner identity (an email, or the account-members group).
+   - Cookie settings (same screen): **SameSite = Lax** (or Strict), **HttpOnly** on, and
+     **Enable binding cookie** on. These settings complement the Worker's CSRF check.
+   - Use a short session duration (for example, 8 hours).
+3. Open the application, Overview: copy **Application Audience (AUD) Tag**. That is `ACCESS_AUD`.
+   Via API it is the `aud` field of the Access application object.
+4. The Worker domain must have **no other route that skips Access** (no bypass policies).

@@ -1,4 +1,9 @@
 import { consoleApi, failure } from "./console-api.ts";
+import { ControlError } from "./control-headers.ts";
+import { readControl } from "./control-reader.ts";
+import { replayControl } from "./control-replay.ts";
+import { checkQuery, controlRoute, controlUrl, type ControlUrl } from "./control-routing.ts";
+import { checkControl, decodedKey, parseControl, VALIDATION_LIMITS } from "./control-validation.ts";
 
 interface Env {
   ASSETS: Fetcher;
@@ -100,6 +105,49 @@ const deny = (status: number, msg: string) =>
   new Response(msg, { status, headers: { "cache-control": "no-store", "content-type": "text/plain" } });
 
 const RAW_WRITE_ROUTES = ["upload", "multipart/create", "multipart/upload"];
+const controlFailure = (status: number) => deny(status, "Control request rejected");
+const fromB64 = decodedKey;
+const isApi = (pathname: string) => pathname === "/api" || pathname.startsWith("/api/");
+
+function metadataKey(raw: string): string | null {
+  if (raw.length > VALIDATION_LIMITS.encodedKeyBytes || new TextEncoder().encode(raw).byteLength > VALIDATION_LIMITS.encodedKeyBytes) return null;
+  try {
+    const param = decodeURIComponent(raw);
+    return fromB64(param) ?? fromB64(decodeURIComponent(param));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Keys a request would modify, derived from the console's write endpoints.
+ * Returns null for non-write requests, [] for a write we cannot attribute (denied).
+ */
+function writeTargets(req: Request, url: ControlUrl, body?: Record<string, unknown>): string[] | null {
+  if (req.method !== "POST" && req.method !== "PUT" && req.method !== "DELETE") return null;
+  const m = url.pathname.match(/^\/api\/buckets\/[^/]+\/([\s\S]+)$/);
+  if (!m) return null;
+  const rest = m[1];
+  if (RAW_WRITE_ROUTES.includes(rest)) {
+    const k = fromB64(url.searchParams.get("key"));
+    return k === null ? [] : [k];
+  }
+  if (["move", "copy", "folder", "delete", "multipart/complete"].includes(rest)) {
+    if (!body) return [];
+    // Match the adapter's unknown-field stripping. A copy only reads its source.
+    const fields = rest === "move" ? ["oldKey", "newKey"]
+      : rest === "copy" ? ["destinationKey"] : ["key"];
+    const keys = fields.map((f) => fromB64(body[f]));
+    return keys.some((k) => k === null) || keys.length === 0 ? [] : (keys as string[]);
+  }
+  // POST /api/buckets/:bucket/:key  (metadata edit). The shipped client sends raw base64,
+  // whose alphabet includes "/". The adapter bounds, validates and authorizes it again.
+  if (req.method === "POST") {
+    const key = metadataKey(rest);
+    return key === null ? [] : [key];
+  }
+  return [];
+}
 
 /**
  * CSRF defence for state-changing requests. A valid Access JWT is attached by Access
@@ -108,7 +156,7 @@ const RAW_WRITE_ROUTES = ["upload", "multipart/create", "multipart/upload"];
  * Allow only same-origin requests: Sec-Fetch-Site must be "same-origin", or, when the
  * browser does not send it, Origin must equal this Worker's origin.
  */
-function csrfError(req: Request, url: URL): string | null {
+function csrfError(req: Request, url: ControlUrl): string | null {
   if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return null;
   const site = req.headers.get("sec-fetch-site");
   if (site !== null) {
@@ -116,7 +164,7 @@ function csrfError(req: Request, url: URL): string | null {
   } else if (req.headers.get("origin") !== url.origin) {
     return "write request without a same-origin Origin blocked";
   }
-  const rest = url.pathname.match(/^\/api\/buckets\/[^/]+\/(.+)$/)?.[1];
+  const rest = url.pathname.match(/^\/api\/buckets\/[^/]+\/([\s\S]+)$/)?.[1];
   const jsonRoute = rest !== undefined && !RAW_WRITE_ROUTES.includes(rest);
   if (jsonRoute && (req.headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase() !== "application/json") {
     return "JSON content type required";
@@ -328,7 +376,12 @@ const handler = {
     }
     if (err) return deny(403, `Invalid Cloudflare Access token: ${err}`);
 
-    const url = new URL(request.url);
+    let url: ControlUrl;
+    try {
+      url = controlUrl(request.url);
+    } catch (error) {
+      return controlFailure(error instanceof ControlError ? error.status : 500);
+    }
 
     // Public, unauthenticated share links would bypass Access: disabled entirely.
     // They also write .r2-explorer/ objects into the bucket. No email handler either.
@@ -343,25 +396,59 @@ const handler = {
     const csrf = csrfError(request, url);
     if (csrf) return deny(403, csrf);
 
+    // Bound controls after auth/CSRF, before any helper or the adapter reads a body.
+    let body: Record<string, unknown> | undefined;
+    let delegated = request;
+    try {
+      checkQuery(url);
+      const route = controlRoute(request.method, url);
+      if (route) {
+        const bytes = await readControl(request);
+        body = parseControl(bytes);
+        checkControl(route, body);
+        delegated = replayControl(request, bytes);
+      }
+      const binaryRoute = request.method === "POST"
+        && /^\/api\/buckets\/[^/]+\/(upload|multipart\/(create|upload))$/.test(url.pathname);
+      if (binaryRoute) {
+        if (fromB64(url.searchParams.get("key")) === null) throw new ControlError(400);
+        if (url.pathname.endsWith("/multipart/upload")) {
+          const id = url.searchParams.get("uploadId");
+          const part = url.searchParams.get("partNumber");
+          if (id === null || new TextEncoder().encode(id).byteLength > VALIDATION_LIMITS.uploadIdBytes
+            || part === null || !/^\d+$/.test(part) || Number(part) < 1
+            || Number(part) > VALIDATION_LIMITS.parts) throw new ControlError(400);
+        }
+      }
+      if (route === "metadata" && metadataKey(url.pathname.split("/").pop()!) === null) throw new ControlError(400);
+    } catch (error) {
+      return controlFailure(error instanceof ControlError ? error.status : 500);
+    }
+
     // Keep the console inside the managed prefixes unless explicitly widened.
     const allowed = (env.WRITE_PREFIXES ?? DEFAULT_WRITE_PREFIXES)
       .split(",")
       .map((p) => p.trim())
       .filter(Boolean);
-    if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
-      return consoleApi(request, env, allowed);
+    if (!allowed.includes("*")) {
+      const targets = writeTargets(request, url, body);
+      if (targets !== null && (targets.length === 0 || targets.some((k) => !allowed.some((p) => k.startsWith(p))))) {
+        return failure(403);
+      }
     }
+    if (isApi(url.pathname)) return consoleApi(delegated, env, allowed);
 
     // Worker-first assets stay behind the same Access and method checks as the API.
     if (request.method !== "GET" && request.method !== "HEAD") return deny(405, "Method not allowed");
+    const assetUrl = new URL(request.url);
     try {
-      const note = await pdfNote(request, env, url);
+      const note = await pdfNote(request, env, assetUrl);
       if (note) {
         if (request.method !== "HEAD") return note;
         void note.body?.cancel().catch(() => {});
         return new Response(null, note);
       }
-      return await protectedAsset(request, env, url);
+      return await protectedAsset(request, env, assetUrl);
     } catch {
       console.error("Backup console assets unavailable");
       return failure(500);
@@ -375,7 +462,13 @@ export default {
     // The URL's effective origin is platform-controlled, never an arbitrary Host,
     // forwarded header, object key or metadata value. HTTP is fixture-loopback only.
     const validOrigin = url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname));
-    const api = url.pathname === "/api" || url.pathname.startsWith("/api/");
+    // Classify the path the way the handler routes it: an escaped "/%61pi/" is still the API.
+    let api = true;
+    try {
+      api = isApi(controlUrl(request.url).pathname);
+    } catch {
+      // A malformed path is a control rejection, never a document.
+    }
     const response = validOrigin ? await handler.fetch(request, env, ctx) : deny(500, "Invalid console origin");
     const headers = new Headers(response.headers);
     headers.set("content-security-policy", api || !validOrigin ? NAVIGATION_POLICY : documentPolicy(url.origin));

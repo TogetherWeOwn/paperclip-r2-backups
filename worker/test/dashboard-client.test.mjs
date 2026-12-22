@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import worker from "../src/index.ts";
-import { mockBucket, signedAccess, nodeRequest } from "./fixtures.mjs";
+import { mockBucket, signedAccess, nodeRequest } from "./adapter-fixtures.mjs";
 import { seedPreviews, seedMediaPreviews, qualifyPreviews } from "./preview-fixtures.mjs";
 import { seedFullEmails, qualifyFullEmails } from "./email-fixtures.mjs";
 import { seedListing, qualifyListing } from "./listing-fixtures.mjs";
@@ -158,7 +158,7 @@ async function originalWrapControl(manifest) {
   replace('const DOCUMENT_PIN = { bytes: 2318, hash: "2a356c67a20ba6174a2c7a04f00e7e2ca2cbaa6faa749181c0a8cac6232055a6" };',
     "const DOCUMENT_PIN = " + JSON.stringify({bytes:html.bytes, hash:html.sha256}) + ";");
   replace('  if (/^\\/email-constructor-v1(?:\\/|$)/.test(url.pathname) || url.pathname.endsWith(".email-constructor-v1.js")) return deny(404, "Not found");', "");
-  replace('"./console-api.ts"', JSON.stringify(new URL("../src/console-api.ts", import.meta.url).href));
+  source = source.replace(/"(\.\/[\w-]+\.ts)"/g, (_, path) => JSON.stringify(new URL("../src/" + path, import.meta.url).href));
   return (await import("data:text/javascript;base64," + Buffer.from(stripTypeScriptTypes(source)).toString("base64"))).default;
 }
 
@@ -404,8 +404,8 @@ test("the exact selected layout derivative exercises all enabled API contracts a
     }
     assert.deepEqual(browserEvidence.exceptions, [], "Click-driven previews must not introduce application runtime exceptions");
     assert.equal(new TextDecoder().decode(state.objects.get("db/qualification/case-text.txt").bytes), "saved UI marker");
-    // An unavailable encoder must fail closed without suppressing independent
-    // API, UI, email and PDF evidence. No optional/skip path for media acceptance.
+    // A changed encoder must fail closed without suppressing independent API, UI,
+    // email and PDF evidence. No optional/skip path for media acceptance.
     browserEvidence.mediaGeneration = { status: "unverified" };
     const mediaEvidence = { ...browserEvidence, previews: [] };
     try {

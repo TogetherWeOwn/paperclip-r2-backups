@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import worker from "../src/index.ts";
-import { mockBucket, signedAccess, request, keyPath } from "./fixtures.mjs";
+import { mockBucket, signedAccess, request, keyPath } from "./adapter-fixtures.mjs";
 
 const root = new URL("../dashboard/", import.meta.url);
 const navigation = "default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; sandbox allow-downloads";
@@ -246,4 +246,20 @@ test("the sole inline bootstrap is identical across original and derivative HTML
     assert.ok(end > bodyStart);
     assert.equal(createHash("sha256").update(html.slice(bodyStart, end)).digest("base64"), "ivd6tHqEA4mIbBgQ80xHC/HM2TD8VhP3tLA5jLgSI+0=");
   }
+});
+
+test("escaped API paths keep the API policy, and malformed paths never become documents", async (t) => {
+  const f = await fixture(t, "escaped-policy");
+  f.objects.set("db/page.html", { bytes: new TextEncoder().encode("<b>stored</b>"), httpMetadata: { contentType: "text/html" } });
+  const key = keyPath("db/page.html");
+  for (const path of [`/api/buckets/BACKUPS/${key}`, `/%61pi/buckets/BACKUPS/${key}`, `/api/%62uckets/BACKUPS/${key}`]) {
+    const response = await f.send(request(path));
+    assert.equal(response.status, 200, path);
+    assert.equal(await response.text(), "<b>stored</b>");
+    assert.equal(response.headers.get("content-security-policy"), navigation, path);
+  }
+  const malformed = await f.send(request("/%ZZ"));
+  assert.equal(malformed.status, 400);
+  policy(malformed, navigation);
+  assert.equal(f.seen.length, 0);
 });

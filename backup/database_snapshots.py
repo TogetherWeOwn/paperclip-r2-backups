@@ -454,7 +454,7 @@ def restore_and_compare(source, dump, manifest):
 
 
 def status_replacement_bytes(objects, key, data):
-    """Aggregate managed bytes after replacing one status object."""
+    """Aggregate inventoried bytes after replacing one status object."""
     previous = sum(obj.size for obj in objects if obj.key == key)
     return sum(obj.size for obj in objects) + len(data) - previous
 
@@ -512,8 +512,7 @@ def drill(cfg, rc, now):
     try:
         # The shared CLI lock excludes backup retention/uploads. Admit the exact
         # replacement delta, including status objects, also for standalone drills.
-        objects = [obj for prefix in ("db/", "instance/", *PREFIXES, "status/")
-                   for obj in rc.list(prefix)]
+        objects = rc.bucket_inventory()
         if status_replacement_bytes(objects, "status/restore-last.json", data) > cfg.cap_bytes:
             raise SnapshotError("restore receipt would exceed aggregate storage cap")
     except Exception:
@@ -522,8 +521,8 @@ def drill(cfg, rc, now):
         data = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
         publish = False
     os.makedirs(cfg.receipt_dir, mode=0o700, exist_ok=True)
-    local = os.path.join(cfg.receipt_dir, f"restore-{now:%Y%m%d-%H%M%S}.json")
-    with open(local, "xb") as stream:
+    with tempfile.NamedTemporaryFile(mode="wb", prefix=f"restore-{now:%Y%m%d-%H%M%S}-",
+                                     suffix=".json", dir=cfg.receipt_dir, delete=False) as stream:
         stream.write(data)
     if publish:
         rc.put_bytes(data, "status/restore-last.json")

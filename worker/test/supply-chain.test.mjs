@@ -48,7 +48,8 @@ test("native npm enforces the project release-age policy and refuses root/depend
     origin = `http://127.0.0.1:${server.address().port}`;
     // Native manager invocations against inert first-party fixtures, not a replacement installer.
     const options = { cwd: project, env: { PATH: process.env.PATH, HOME: root, CI: "true", npm_config_cache: join(root, "cache") }, timeout: 60_000, maxBuffer: 1024 * 1024 };
-    assert.equal((await exec("npm", ["--version"], options)).stdout.trim(), "11.19.0");
+    const [, major, minor] = /^(\d+)\.(\d+)\.\d+$/.exec((await exec("npm", ["--version"], options)).stdout.trim())?.map(Number) ?? [];
+    assert.ok(major > 11 || (major === 11 && minor >= 19), "stable npm >=11.19.0 required");
     assert.equal((await exec("npm", ["config", "get", "min-release-age"], options)).stdout.trim(), "3");
     assert.equal((await exec("npm", ["config", "get", "ignore-scripts"], options)).stdout.trim(), "true");
     await exec("npm", ["install", "--no-audit", "--no-fund", `--registry=${origin}`], options);

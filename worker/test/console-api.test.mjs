@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { consoleApi, ADAPTER_VERSION } from "../src/console-api.ts";
-import { encode, keyPath, mockBucket, request } from "./fixtures.mjs";
+import { encode, keyPath, mockBucket, request } from "./adapter-fixtures.mjs";
 
 const base = "/api/buckets/BACKUPS";
 const prefixes = ["db/", "instance/", "status/"];
