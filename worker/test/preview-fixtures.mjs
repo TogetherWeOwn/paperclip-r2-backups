@@ -358,7 +358,7 @@ export async function qualifyPreviews(cdp, origin, names, evidence, setPdfImageM
           }
         }
       } else if (mediaObjects.has(name)) {
-        await qualifyMedia(cdp, evaluate, name, record, evidence.network.slice(networkStart), mediaObjects.get(name));
+        await qualifyMedia(cdp, evaluate, name, record, () => evidence.network.slice(networkStart), mediaObjects.get(name));
       } else if (name.endsWith(".png")) {
         record.actual = await evaluate(`
           await wait(() => document.querySelector('.preview-image')?.naturalWidth === 1, 'Decoded local image');

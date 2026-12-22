@@ -85,7 +85,8 @@ export async function qualifyMedia(cdp, evaluate, name, record, responses, expec
     assert.ok(record.actual.pixels.colored > 100);
     assert.ok(record.actual.pixels.max - record.actual.pixels.min > 100, "Decoded video must contain the authored pattern, not a blank frame");
   }
-  const response = responses.findLast(response => new URL(response.url).pathname === `/api/buckets/BACKUPS/${Buffer.from(expected.key).toString("base64")}`);
+  // Read the responses only now: the object can finish loading after the preview opens.
+  const response = responses().findLast(response => new URL(response.url).pathname === `/api/buckets/BACKUPS/${Buffer.from(expected.key).toString("base64")}`);
   assert.ok(response, "Media object request observed");
   const body = await cdp.call("Network.getResponseBody", { requestId: response.requestId });
   const bytes = Buffer.from(body.body, body.base64Encoded ? "base64" : "utf8");
