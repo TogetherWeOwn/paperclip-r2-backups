@@ -1,22 +1,24 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { barsMp4, toneMp3 } from "./media-encoder.mjs";
 
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const MEDIA = [
+  { name: "case-audio.mp3", contentType: "audio/mpeg", encode: toneMp3, sha256: "187740f8c290660d788a09775293b9b1b59b459e191139cc3983567d1853f0a8" },
+  { name: "case-video.mp4", contentType: "video/mp4", encode: barsMp4, sha256: "3b471f9e0e911421f23765fde6cd6a0c27dfc9c7e0bee3985e475b6f54c5c710" },
+];
+
+/** Every byte comes from media-encoder.mjs and must match its reviewed digest. No corpus, PATH lookup or skip. */
 export async function mediaFixtures(artifacts) {
-  // No attributable corpus or exact encoder operation is approved. Fail closed
-  // before probing PATH: runner availability is not provenance or permission.
+  const media = MEDIA.map((file) => ({ ...file, bytes: file.encode() }));
   await writeFile(new URL("media-sources.json", artifacts), JSON.stringify({
-    status: "unavailable", generation: "deferred", files: [],
-    missing: ["authenticated source and toolchain input lock", "exact build recipe",
-      "trusted build/output record", "enforceable acquisition/build/cleanup bounds", "independent approval"],
-    requiredSignals: [
-      { name: "case-audio.mp3", contentType: "audio/mpeg", source: "sine=frequency=440:sample_rate=44100:duration=1",
-        codec: ["-c:a", "libmp3lame", "-b:a", "64k"] },
-      { name: "case-video.mp4", contentType: "video/mp4", source: "testsrc2=size=64x48:rate=10:duration=1",
-        codec: ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] },
-    ],
+    generation: "first-party", generator: "worker/test/media-encoder.mjs", node: process.version,
+    files: media.map(({ name, contentType, bytes, encode, sha256: pin }) =>
+      ({ name, contentType, encoder: encode.name, bytes: bytes.length, sha256: sha256(bytes), pin })),
   }, null, 2));
-  throw new Error("Media qualification unavailable: no approved attributable corpus or encoder operation");
+  for (const { name, bytes, sha256: pin } of media) assert.equal(sha256(bytes), pin, name);
+  return media.map(({ name, bytes, contentType }) => [name, bytes, contentType]);
 }
 
 export async function qualifyMedia(cdp, evaluate, name, record, responses, expected) {
@@ -50,8 +52,21 @@ export async function qualifyMedia(cdp, evaluate, name, record, responses, expec
         pixels.max = Math.max(pixels.max, data[i], data[i+1], data[i+2]);
       }
     }
+    let tone = null;
+    if (${JSON.stringify(tag)} === 'audio') {
+      const encoded = await (await fetch(element.currentSrc)).arrayBuffer();
+      const samples = (await new OfflineAudioContext(1, 1, 44100).decodeAudioData(encoded)).getChannelData(0);
+      let peak = 0, energy = 0, re = 0, im = 0;
+      for (let i = 0; i < samples.length; i++) {
+        peak = Math.max(peak, Math.abs(samples[i]));
+        energy += samples[i] ** 2;
+        re += samples[i] * Math.cos(2 * Math.PI * 440 * i / 44100);
+        im += samples[i] * Math.sin(2 * Math.PI * 440 * i / 44100);
+      }
+      tone = {samples:samples.length, peak, share440:2 * (re ** 2 + im ** 2) / (samples.length * energy)};
+    }
     return {...initial, progressed, paused:element.paused, seeked:element.currentTime,
-      error:element.error?.code || null, pixels};
+      error:element.error?.code || null, pixels, tone};
   `);
   assert.equal(record.actual.controls, true);
   assert.ok(record.actual.source.startsWith("blob:"), "Use the unchanged client's object-URL media path");
@@ -60,6 +75,10 @@ export async function qualifyMedia(cdp, evaluate, name, record, responses, expec
   assert.equal(record.actual.paused, true);
   assert.ok(Math.abs(record.actual.seeked - 0.5) < 0.05);
   assert.equal(record.actual.error, null);
+  if (tag === "audio") {
+    assert.ok(record.actual.tone.peak > 0.05, "Decoded audio must contain the authored tone, not silence");
+    assert.ok(record.actual.tone.share440 > 0.6, "One windowed spectral line puts two thirds of its energy at 440 Hz");
+  }
   if (tag === "video") {
     assert.equal(record.actual.width, 64);
     assert.equal(record.actual.height, 48);
@@ -71,7 +90,7 @@ export async function qualifyMedia(cdp, evaluate, name, record, responses, expec
   const body = await cdp.call("Network.getResponseBody", { requestId: response.requestId });
   const bytes = Buffer.from(body.body, body.base64Encoded ? "base64" : "utf8");
   record.transfer = { status: response.status, mimeType: response.mimeType, bytes: bytes.length,
-    sha256: createHash("sha256").update(bytes).digest("hex"), equal: bytes.equals(expected.bytes) };
+    sha256: sha256(bytes), equal: bytes.equals(expected.bytes) };
   assert.equal(record.transfer.status, 200);
   assert.equal(record.transfer.mimeType, expected.contentType);
   assert.equal(record.transfer.equal, true);
