@@ -43,9 +43,7 @@ See `worker/README.md`.
 
 GitHub Actions is the CI of record. The Backup CI workflow runs Python unit/negative
 coverage and real PostgreSQL/pgvector restore fixtures; it retains a fixture receipt
-artifact for the tested head. Full suites/integration restores are not run on the
-shared host. Only a focused reproduction of an individual failing test is local
-diagnostic work. CI fixtures are not evidence of a successful live installation.
+artifact for the tested head. CI fixtures are not evidence of a successful live installation.
 
 ## License
 MIT

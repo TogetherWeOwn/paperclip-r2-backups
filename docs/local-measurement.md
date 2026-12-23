@@ -168,7 +168,7 @@ limits, the exact missing controls and `not_needed_no_capture_started`. It neith
 creates a run scratch directory nor opens a database or operation lock. Invalid
 configuration/path or receipt-write failure returns failure without falling back
 to remote status. Lack of a saved receipt is not success. Full suites and existing
-synthetic restores run only on GitHub Actions for the exact PR head; they qualify
+synthetic restores run on GitHub Actions; they qualify
 source behavior, never live supervision, sizing or offsite recoverability.
 
 REA angle: reuse the shipped capture/format/lock mechanisms and documented native
