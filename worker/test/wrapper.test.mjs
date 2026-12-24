@@ -4,12 +4,15 @@ import { env, encode, jwt, token, certsFetch, request, path } from "./fixtures.m
 import { CONTROL_LIMITS } from "../src/control-reader.ts";
 
 const delegated = [];
-mock.module("r2-explorer", { namedExports: { R2Explorer: () => ({
-  async fetch(request) {
+const adapter = new URL("../src/console-api.ts", import.meta.url).href;
+const { failure } = await import(adapter);
+mock.module(adapter, { namedExports: {
+  failure,
+  async consoleApi(request) {
     delegated.push(request);
     return new Response("delegated");
   },
-}) } });
+} });
 const { default: worker } = await import("../src/index.ts");
 globalThis.fetch = certsFetch();
 const run = (req, overrides = {}) => worker.fetch(req, { ...env, ...overrides }, {});
@@ -59,7 +62,7 @@ test("CSRF and disabled routes fail before application body work", async () => {
     req.body.getReader = () => assert.fail("disabled route read body");
     await denied(req, 404);
   }
-  const response = await run(request("/", { method: "GET" }));
+  const response = await run(request("/favicon.ico", { method: "GET" }));
   assert.equal(await response.text(), "fixture asset");
 });
 

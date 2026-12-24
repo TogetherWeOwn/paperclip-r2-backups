@@ -1,3 +1,4 @@
+// Main's Explorer contract, run against the native adapter. Each deliberate difference says so.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.ts";
@@ -7,7 +8,7 @@ globalThis.fetch = certsFetch();
 const run = (req, BACKUPS) => worker.fetch(req, { ...env, BACKUPS }, {});
 const noR2 = new Proxy({}, { get() { assert.fail("unexpected R2 access"); } });
 
-test("pinned Explorer accepts valid completion and strips only unknown fields", async () => {
+test("adapter accepts valid completion and strips only unknown fields", async () => {
   const parts = [{ etag: '"second opaque"', partNumber: 2, extra: 1 }, { etag: "first opaque", partNumber: 1 }];
   const calls = [];
   const bucket = {
@@ -24,17 +25,22 @@ test("pinned Explorer accepts valid completion and strips only unknown fields", 
   assert.equal((await response.json()).success, true);
 });
 
-test("pinned Explorer metadata records and list-query representation stay compatible", async () => {
+test("adapter metadata records and list-query representation stay compatible", async () => {
   const calls = [];
   const bucket = {
     async get(key) { calls.push(["get", key]); return { body: "fixture" }; },
     async put(key, body, options) { calls.push(["put", key, body, options]); return { key }; },
     async list(options) { calls.push(["list", options]); return { objects: [], truncated: false }; },
   };
-  const metadata = { customMetadata: { label: "☃", nested: { fixture: [1, 2] } }, httpMetadata: { contentType: "text/plain" } };
+  const metadata = { customMetadata: { label: "☃" }, httpMetadata: { contentType: "text/plain" } };
   const response = await run(request(path(encodeURIComponent(encode("db/file"))), { body: metadata }), bucket);
   assert.equal(response.status, 200);
-  assert.deepEqual(calls[1], ["put", "db/file", "fixture", metadata]);
+  const [, , , options] = calls[1];
+  assert.deepEqual(calls[1].slice(0, 3), ["put", "db/file", "fixture"]);
+  assert.deepEqual({ ...options, customMetadata: { ...options.customMetadata } }, metadata);
+  // Difference: R2 stores strings, so a nested value is rejected instead of stringified.
+  const nested = { ...metadata, customMetadata: { nested: { fixture: [1, 2] } } };
+  assert.equal((await run(request(path(encodeURIComponent(encode("db/file"))), { body: nested }), noR2)).status, 400);
   const list = await run(request("/api/buckets/BACKUPS?include=httpMetadata&include=customMetadata&limit=1&prefix=" + encodeURIComponent(encode("db/")), { method: "GET" }), bucket);
   assert.equal(list.status, 200);
   assert.deepEqual(calls[2][1].include, ["httpMetadata", "customMetadata"]);
@@ -42,24 +48,43 @@ test("pinned Explorer metadata records and list-query representation stay compat
   assert.equal(calls[2][1].limit, 1);
 });
 
-test("pinned Explorer resolves double-encoded metadata keys under wildcard and managed prefixes", async () => {
+test("adapter decodes a metadata key once and never reaches storage for a double-encoded key", async () => {
   const calls = [];
   const bucket = {
     async get(key) { calls.push(["get", key]); return { body: "fixture" }; },
     async put(key) { calls.push(["put", key]); return { key }; },
   };
   const body = { customMetadata: {}, httpMetadata: {} };
-  const route = (key) => path(encodeURIComponent(encodeURIComponent(encode(key))));
+  const once = (key) => path(encodeURIComponent(encode(key)));
+  const twice = (key) => path(encodeURIComponent(encodeURIComponent(encode(key))));
   for (const WRITE_PREFIXES of ["*", undefined]) {
-    const response = await worker.fetch(request(route("db/a"), { body }), { ...env, BACKUPS: bucket, WRITE_PREFIXES }, {});
-    assert.equal(response.status, 200);
+    const send = (route, BACKUPS) => worker.fetch(request(route, { body }), { ...env, BACKUPS, WRITE_PREFIXES }, {});
+    assert.equal((await send(once("db/a"), bucket)).status, 200);
+    // Difference: Explorer decoded twice. The shipped client never sends this form.
+    assert.equal((await send(twice("db/a"), noR2)).status, 404);
   }
   assert.deepEqual(calls, [["get", "db/a"], ["put", "db/a"], ["get", "db/a"], ["put", "db/a"]]);
-  assert.equal((await run(request(route("outside/ax"), { body }), noR2)).status, 403);
-  assert.equal((await run(request(route("db/" + "a".repeat(1022)), { body }), noR2)).status, 400);
+  for (const route of [once, twice]) {
+    assert.equal((await run(request(route("outside/ax"), { body }), noR2)).status, 403);
+    assert.equal((await run(request(route("db/" + "a".repeat(1022)), { body }), noR2)).status, 400);
+  }
 });
 
-test("pinned Explorer multipart create/upload and object upload retain streams", async () => {
+test("raw base64 keys containing a slash stay editable inside managed prefixes only", async () => {
+  const calls = [];
+  const bucket = {
+    async get(key) { calls.push(["get", key]); return { body: "fixture" }; },
+    async put(key) { calls.push(["put", key]); return { key }; },
+  };
+  const body = { customMetadata: {}, httpMetadata: {} };
+  assert.ok(encode("db/???").includes("/") && encode("no/???").includes("/"));
+  assert.equal((await run(request(path(encode("db/???")), { body }), bucket)).status, 200);
+  assert.deepEqual(calls, [["get", "db/???"], ["put", "db/???"]]);
+  assert.equal((await run(request(path(encode("no/???")), { body }), noR2)).status, 403);
+  assert.equal((await run(request(path(encode("db/???")), { body: "{" }), noR2)).status, 400);
+});
+
+test("adapter multipart create/upload and object upload retain streams", async () => {
   const calls = [];
   const bucket = {
     async createMultipartUpload(key, options) { calls.push(["create", key, options]); return { key, uploadId: "upload" }; },
@@ -71,14 +96,15 @@ test("pinned Explorer multipart create/upload and object upload retain streams",
   const metadata = encode(JSON.stringify({ contentType: "text/plain" }));
   const query = `?key=${encodeURIComponent(encode("db/file"))}&httpMetadata=${encodeURIComponent(metadata)}`;
   assert.equal((await run(request(path("multipart/create") + query), bucket)).status, 200);
-  assert.equal((await run(request(path("multipart/upload") + query + "&uploadId=upload&partNumber=2", { body: "part data", headers: { "content-type": "multipart/form-data" } }), bucket)).status, 200);
+  assert.equal((await run(request(path("multipart/upload") + `?key=${encodeURIComponent(encode("db/file"))}&uploadId=upload&partNumber=2`, { body: "part data", headers: { "content-type": "multipart/form-data" } }), bucket)).status, 200);
   assert.equal((await run(request(path("upload") + query, { body: "object data", headers: { "content-type": "multipart/form-data" } }), bucket)).status, 200);
   assert.deepEqual(calls[0], ["create", "db/file", { httpMetadata: { contentType: "text/plain" }, customMetadata: undefined }]);
   assert.deepEqual(calls[1], ["part", "db/file", "upload", 2, "part data"]);
   assert.equal(calls[2][2], "object data");
 });
 
-test("pinned Explorer preserves copy authorization and service error semantics", async () => {
+test("adapter preserves copy authorization and hides service error detail", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
   const calls = [];
   const bucket = {
     async get(key) { calls.push(["get", key]); return { body: "fixture", customMetadata: {}, httpMetadata: {} }; },
@@ -91,8 +117,10 @@ test("pinned Explorer preserves copy authorization and service error semantics",
   const completion = await run(request(path("multipart/complete"), {
     body: { key: encode("db/file"), uploadId: "upload", parts: [{ etag: "opaque", partNumber: 1 }] },
   }), bucket);
-  assert.equal(completion.status, 400);
-  assert.deepEqual(await completion.json(), { msg: "fixture upload unavailable" });
+  // Difference: Explorer returned 400 with the storage error text.
+  assert.equal(completion.status, 500);
+  assert.deepEqual(await completion.json(), { msg: "Internal server error" });
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [["Backup console operation failed"]]);
 });
 
 test("supported routing encodings retain valid folder behavior", async () => {

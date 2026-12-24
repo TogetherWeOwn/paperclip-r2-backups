@@ -133,12 +133,30 @@ jobs:
         run: node --test test/control-replay.test.mjs
       - name: Wrapper integration regressions
         run: node --experimental-test-module-mocks --test test/wrapper.test.mjs
-      - name: Pinned Explorer integration regressions
+      - name: Explorer contract regressions against the native adapter
         run: node --test test/explorer.test.mjs
+      - name: Record the locked graph and installed tool distributions
+        env:
+          EVIDENCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          mkdir -p artifacts
+          npm ls --package-lock-only --all --json > artifacts/locked-graph.json
+          node test/record-build-evidence.mjs
       - name: Typecheck Worker
         run: npm run typecheck
       - name: Non-deploy Worker build
-        run: npm run build
+        run: npm run build -- --metafile=artifacts/worker-metafile.json
+      - name: Full suite with native R2, browser and media fixtures
+        run: npm test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: worker-adapter-client-evidence
+          path: |
+            worker/artifacts/
+            worker/dist/
+          retention-days: 14
+          if-no-files-found: warn
   ci-ok:
     name: ci-ok
     if: always()
