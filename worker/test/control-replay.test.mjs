@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readControl } from "../src/control-reader.ts";
+import { ControlError, readControl } from "../src/control-reader.ts";
 import { replayControl } from "../src/control-replay.ts";
 import { parseControl } from "../src/control-validation.ts";
 
@@ -35,6 +35,17 @@ test("replay preserves request properties and exact consumed bytes without cloni
   assert.deepEqual(new Uint8Array(await replay.arrayBuffer()), bytes);
   controller.abort();
   assert.equal(replay.signal.aborted, true);
+});
+
+test("readControl rejects a stream that fails after a valid JSON chunk", async () => {
+  const request = new Request(url, {
+    method: "POST", duplex: "half",
+    body: new ReadableStream({
+      start(stream) { stream.enqueue(new TextEncoder().encode('{"key":"ZGIvZmlsZQ=="}')); },
+      pull(stream) { stream.error(new Error("stream failed")); },
+    }, { highWaterMark: 0 }),
+  });
+  await assert.rejects(readControl(request), (error) => error instanceof ControlError && error.status === 400);
 });
 
 test("already aborted signals propagate to replay", () => {
